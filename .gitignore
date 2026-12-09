@@ -1,0 +1,10 @@
+# 機密情報を含むヘッダファイルは絶対にコミットしない
+secrets.h
+
+# Arduino / エディタ一時ファイル
+build/
+*.bin
+*.elf
+*.map
+.vscode/
+SyncToy_*.dat
