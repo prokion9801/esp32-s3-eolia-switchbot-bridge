@@ -1,0 +1,548 @@
+#include <WiFi.h>
+#include <WiFiUdp.h>
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
+#include <NimBLEDevice.h>
+#include <esp_task_wdt.h>
+#include <math.h>
+#include "secrets.h"
+
+// ==========================================
+// 1. 機器・プロトコル定数
+// ==========================================
+const IPAddress EOLIA_IP(EOLIA_IP_ADDR);
+const IPAddress ECHONET_MCAST_IP(224, 0, 23, 0);
+const uint16_t  ECHONET_PORT = 3610;
+
+// ウォッチドッグタイムアウト（秒）
+const uint32_t WDT_TIMEOUT_SEC = 30;
+
+// ==========================================
+// 2. BLE（NimBLE）関連変数
+// ==========================================
+NimBLEScan* pBLEScan;
+
+portMUX_TYPE dataMux = portMUX_INITIALIZER_UNLOCKED;
+uint8_t latestMfgData[32];
+size_t latestMfgLen = 0;
+int latestBleRssi = 0;
+bool hasNewPacket = false;
+
+int lastTempTenths = -9999; // 0.1℃単位整数（例: 22.5℃ -> 225）
+int lastHumidity   = -1;    // 1%単位整数
+
+// ==========================================
+// 3. ECHONET Lite（UDP 3610）関連変数
+// ==========================================
+WiFiUDP udp;
+uint16_t tidCounter = 1;
+
+struct EoliaState {
+  bool valid = false;
+  uint8_t epc80 = 0xFF; // 動作状態 (0x30:ON, 0x31:OFF)
+  uint8_t epcB0 = 0xFF; // 運転モード (0x41:自動, 0x42:冷房, 0x43:暖房, 0x44:除湿, 0x45:送風)
+  uint8_t epcB3 = 0xFD; // 設定温度 (1℃整数, 0xFD:無効)
+  int8_t  epcBB = -128; // 室内温度 (符号付き1℃整数)
+  uint8_t epcA0 = 0xFF; // 風量 (0x41:自動/しずか, 0x32..0x36:風量1..4)
+  uint8_t epcA1 = 0xFF; // 風向自動 (0x41:自動, 0x42:非自動, 0x43:上下自動)
+  uint8_t epcA4 = 0xFF; // 風向上下 (0x41:上, 0x44:上中, 0x43:中央, 0x45:下中, 0x42:下)
+} eolia;
+
+enum BbSyncState {
+  BB_IDLE = 0,
+  BB_WAIT_DELAY,
+  BB_WAIT_RESPONSE
+};
+BbSyncState bbSyncState = BB_IDLE;
+unsigned long bbStateTimestampMs = 0;
+
+// Wi-Fi再接続管理用
+unsigned long lastWifiCheckMs = 0;
+bool wifiWasConnected = false;
+
+// ==========================================
+// 4. GAS HTTPS POST 送信処理
+// ==========================================
+bool postJsonToGas(const String& jsonPayload, const char* logTag) {
+  if (WiFi.status() != WL_CONNECTED) {
+    Serial.printf("[GAS:%s] SKIP (Wi-Fi disconnected)\n", logTag);
+    return false;
+  }
+
+  for (int attempt = 1; attempt <= 2; attempt++) {
+    esp_task_wdt_reset();
+
+    WiFiClientSecure client;
+    client.setInsecure(); // ルート証明書期限切れによる長期運用停止を防止
+    client.setTimeout(15);
+
+    HTTPClient http;
+    // GASはdoPost()実行完了後にHTTP 302を返すため、リダイレクト先を追跡せず302を成功とする
+    http.setFollowRedirects(HTTPC_DISABLE_FOLLOW_REDIRECTS);
+    http.setTimeout(15000);
+
+    if (!http.begin(client, GAS_WEBHOOK_URL)) {
+      Serial.printf("[GAS:%s] http.begin failed (attempt %d)\n", logTag, attempt);
+      delay(1000);
+      continue;
+    }
+
+    http.addHeader("Content-Type", "application/json");
+    int httpCode = http.POST(jsonPayload);
+    esp_task_wdt_reset();
+
+    if (httpCode == 200 || httpCode == 302) {
+      http.end();
+      Serial.printf("[GAS:%s] OK (HTTP %d)\n", logTag, httpCode);
+      return true;
+    } else if (httpCode > 0) {
+      Serial.printf("[GAS:%s] WARN (HTTP %d, attempt %d)\n", logTag, httpCode, attempt);
+      http.end();
+    } else {
+      Serial.printf("[GAS:%s] ERR (%s, attempt %d)\n",
+                    logTag, http.errorToString(httpCode).c_str(), attempt);
+      http.end();
+    }
+
+    if (attempt < 2) {
+      delay(1000);
+    }
+  }
+  return false;
+}
+
+void sendBleToGas(float tempC, int humidity, float absH) {
+  char payload[320];
+  snprintf(payload, sizeof(payload),
+           "{\"source\":\"esp32_ble\",\"token\":\"%s\",\"context\":{"
+           "\"deviceMac\":\"%s\",\"temperature\":%.1f,\"humidity\":%d,\"absHumidity\":%.2f}}",
+           BLE_AUTH_TOKEN,
+           SWITCHBOT_HUB2_MAC,
+           tempC,
+           humidity,
+           absH);
+  postJsonToGas(String(payload), "BLE");
+}
+
+// ==========================================
+// 5. BLEデコード・絶対湿度計算
+// ==========================================
+float calcAbsoluteHumidity(float tempC, float rh) {
+  float es = 6.1078f * powf(10.0f, (7.5f * tempC) / (tempC + 237.3f));
+  float e  = es * (rh / 100.0f);
+  return (216.7f * e) / (tempC + 273.15f);
+}
+
+bool decodeHub2MfgData(const uint8_t* data, size_t len, int& tempTenths, int& humidity) {
+  if (len < 18) return false;
+  if (data[0] != 0x69 || data[1] != 0x09) return false;
+
+  int decPart = data[15] & 0x0F;
+  int intPart = data[16] & 0x7F;
+  int sign    = (data[16] & 0x80) ? 1 : -1;
+  int humVal  = data[17] & 0x7F;
+
+  tempTenths = sign * (intPart * 10 + decPart);
+  humidity   = humVal;
+  return true;
+}
+
+class MyScanCallbacks : public NimBLEScanCallbacks {
+  void onResult(const NimBLEAdvertisedDevice* advertisedDevice) override {
+    std::string addr = advertisedDevice->getAddress().toString();
+    for (auto& c : addr) c = tolower(c);
+
+    if (addr == SWITCHBOT_HUB2_MAC && advertisedDevice->haveManufacturerData()) {
+      std::string mfg = advertisedDevice->getManufacturerData();
+      size_t copyLen = (mfg.length() < sizeof(latestMfgData)) ? mfg.length() : sizeof(latestMfgData);
+
+      portENTER_CRITICAL(&dataMux);
+      memcpy(latestMfgData, mfg.data(), copyLen);
+      latestMfgLen = copyLen;
+      latestBleRssi = advertisedDevice->getRSSI();
+      hasNewPacket = true;
+      portEXIT_CRITICAL(&dataMux);
+    }
+  }
+};
+
+// ==========================================
+// 6. ECHONET Lite 電文送信・解析・ログ・GAS通知
+// ==========================================
+const char* modeToStr(uint8_t b0) {
+  switch (b0) {
+    case 0x41: return "自動";
+    case 0x42: return "冷房";
+    case 0x43: return "暖房";
+    case 0x44: return "除湿";
+    case 0x45: return "送風";
+    default:   return "不明";
+  }
+}
+
+const char* fanToStr(uint8_t a0) {
+  switch (a0) {
+    case 0x41: return "自動/しずか";
+    case 0x32: return "風量1";
+    case 0x33: return "風量2";
+    case 0x34: return "風量3";
+    case 0x36: return "風量4";
+    default:   return "不明";
+  }
+}
+
+const char* swingAutoToStr(uint8_t a1) {
+  switch (a1) {
+    case 0x41: return "自動";
+    case 0x42: return "非自動";
+    case 0x43: return "上下自動";
+    default:   return "不明";
+  }
+}
+
+const char* vaneVertToStr(uint8_t a4) {
+  switch (a4) {
+    case 0x41: return "上(水平)";
+    case 0x44: return "上中";
+    case 0x43: return "中央";
+    case 0x45: return "下中";
+    case 0x42: return "下";
+    default:   return "不明";
+  }
+}
+
+void reportEoliaStatus(const char* tag) {
+  const char* powerStr = (eolia.epc80 == 0x30) ? "ON" : ((eolia.epc80 == 0x31) ? "OFF" : "???");
+
+  char setTempStr[16];
+  if (eolia.epcB3 == 0xFD || eolia.epcB3 == 0xFF) {
+    snprintf(setTempStr, sizeof(setTempStr), "--");
+  } else {
+    snprintf(setTempStr, sizeof(setTempStr), "%d℃", eolia.epcB3);
+  }
+
+  char roomTempStr[16];
+  if (eolia.epcBB == -128) {
+    snprintf(roomTempStr, sizeof(roomTempStr), "--");
+  } else {
+    snprintf(roomTempStr, sizeof(roomTempStr), "%d℃", eolia.epcBB);
+  }
+
+  char diffValStr[16];
+  char diffLogStr[28];
+  if (eolia.epcBB != -128 && lastTempTenths != -9999) {
+    float diff = (float)eolia.epcBB - (lastTempTenths / 10.0f);
+    snprintf(diffValStr, sizeof(diffValStr), "%+.1f℃", diff);
+    snprintf(diffLogStr, sizeof(diffLogStr), " | 乖離=%s", diffValStr);
+  } else {
+    snprintf(diffValStr, sizeof(diffValStr), "--");
+    diffLogStr[0] = '\0';
+  }
+
+  char swingStr[48];
+  snprintf(swingStr, sizeof(swingStr), "%s/%s", swingAutoToStr(eolia.epcA1), vaneVertToStr(eolia.epcA4));
+
+  // シリアル出力
+  Serial.printf("[EOLIA:%s] %-3s | モード=%s | 設定=%s | 室温(0xBB)=%s%s | 風量=%s | 風向=%s\n",
+                tag,
+                powerStr,
+                modeToStr(eolia.epcB0),
+                setTempStr,
+                roomTempStr,
+                diffLogStr,
+                fanToStr(eolia.epcA0),
+                swingStr);
+
+  // GASへ通知（INIT_GET / INF+BB / INF_NO_BB すべて送信）
+  char payload[512];
+  snprintf(payload, sizeof(payload),
+           "{\"source\":\"esp32_eolia\",\"token\":\"%s\",\"context\":{"
+           "\"event\":\"%s\",\"power\":\"%s\",\"mode\":\"%s\",\"setTemp\":\"%s\","
+           "\"roomTemp\":\"%s\",\"diffTemp\":\"%s\",\"fan\":\"%s\",\"swing\":\"%s\"}}",
+           BLE_AUTH_TOKEN,
+           tag,
+           powerStr,
+           modeToStr(eolia.epcB0),
+           setTempStr,
+           roomTempStr,
+           diffValStr,
+           fanToStr(eolia.epcA0),
+           swingStr);
+  postJsonToGas(String(payload), "EOLIA");
+}
+
+void sendEchonetGet(const uint8_t* epcs, uint8_t opc) {
+  uint8_t pkt[64];
+  int idx = 0;
+
+  pkt[idx++] = 0x10;
+  pkt[idx++] = 0x81;
+
+  uint16_t tid = tidCounter++;
+  pkt[idx++] = (tid >> 8) & 0xFF;
+  pkt[idx++] = tid & 0xFF;
+
+  pkt[idx++] = 0x05;
+  pkt[idx++] = 0xFF;
+  pkt[idx++] = 0x01;
+
+  pkt[idx++] = 0x01;
+  pkt[idx++] = 0x30;
+  pkt[idx++] = 0x01;
+
+  pkt[idx++] = 0x62;
+  pkt[idx++] = opc;
+
+  for (uint8_t i = 0; i < opc; i++) {
+    pkt[idx++] = epcs[i];
+    pkt[idx++] = 0x00;
+  }
+
+  udp.beginPacket(EOLIA_IP, ECHONET_PORT);
+  udp.write(pkt, idx);
+  udp.endPacket();
+}
+
+void requestEoliaFull7() {
+  const uint8_t epcs[7] = {0x80, 0xB0, 0xB3, 0xBB, 0xA0, 0xA1, 0xA4};
+  sendEchonetGet(epcs, 7);
+}
+
+void requestEoliaRoomTempOnly() {
+  const uint8_t epc[1] = {0xBB};
+  sendEchonetGet(epc, 1);
+}
+
+void startEchonetUdp() {
+  udp.stop();
+  if (udp.beginMulticast(ECHONET_MCAST_IP, ECHONET_PORT)) {
+    Serial.println("[NET] ECHONET Lite UDP 3610 & Multicast (224.0.23.0) Ready!");
+  } else {
+    Serial.println("[WARN] Multicast begin failed, fallback to unicast UDP 3610");
+    udp.begin(ECHONET_PORT);
+  }
+}
+
+void handleEchonetPacket() {
+  int packetSize = udp.parsePacket();
+  if (packetSize <= 0) return;
+
+  IPAddress remoteIp = udp.remoteIP();
+  uint8_t buf[256];
+  int len = udp.read(buf, sizeof(buf));
+
+  if (remoteIp != EOLIA_IP) return;
+  if (len < 12) return;
+  if (buf[0] != 0x10 || buf[1] != 0x81) return;
+
+  uint8_t esv = buf[10];
+  uint8_t opc = buf[11];
+
+  if (esv != 0x72 && esv != 0x73) return;
+
+  bool triggerChanged = false;
+  bool gotBb = false;
+  int pos = 12;
+
+  for (uint8_t i = 0; i < opc; i++) {
+    if (pos + 2 > len) break;
+    uint8_t epc = buf[pos++];
+    uint8_t pdc = buf[pos++];
+    if (pos + pdc > len) break;
+
+    if (pdc == 1) {
+      uint8_t val = buf[pos];
+      switch (epc) {
+        case 0x80:
+          if (eolia.epc80 != val) { eolia.epc80 = val; triggerChanged = true; }
+          break;
+        case 0xB0:
+          if (eolia.epcB0 != val) { eolia.epcB0 = val; triggerChanged = true; }
+          break;
+        case 0xB3:
+          if (eolia.epcB3 != val) { eolia.epcB3 = val; triggerChanged = true; }
+          break;
+        case 0xA0:
+          if (eolia.epcA0 != val) { eolia.epcA0 = val; triggerChanged = true; }
+          break;
+        case 0xA1:
+          if (eolia.epcA1 != val) { eolia.epcA1 = val; triggerChanged = true; }
+          break;
+        case 0xA4:
+          if (eolia.epcA4 != val) { eolia.epcA4 = val; triggerChanged = true; }
+          break;
+        case 0xBB:
+          eolia.epcBB = (int8_t)val;
+          gotBb = true;
+          break;
+      }
+    }
+    pos += pdc;
+  }
+
+  if (esv == 0x72) {
+    eolia.valid = true;
+    if (opc >= 6) {
+      reportEoliaStatus("INIT_GET");
+    } else if (gotBb) {
+      bbSyncState = BB_IDLE;
+      reportEoliaStatus("INF+BB");
+    }
+  } else if (esv == 0x73) {
+    if (triggerChanged || !eolia.valid) {
+      eolia.valid = true;
+      bbSyncState = BB_WAIT_DELAY;
+      bbStateTimestampMs = millis();
+    }
+  }
+}
+
+void processEoliaBbSync() {
+  unsigned long now = millis();
+  if (bbSyncState == BB_WAIT_DELAY) {
+    if (now - bbStateTimestampMs >= 100) {
+      requestEoliaRoomTempOnly();
+      bbSyncState = BB_WAIT_RESPONSE;
+      bbStateTimestampMs = now;
+    }
+  } else if (bbSyncState == BB_WAIT_RESPONSE) {
+    if (now - bbStateTimestampMs >= 1500) {
+      bbSyncState = BB_IDLE;
+      reportEoliaStatus("INF_NO_BB");
+    }
+  }
+}
+
+// ==========================================
+// 7. Wi-Fi接続・監視
+// ==========================================
+void ensureWifiConnected() {
+  unsigned long now = millis();
+  if (now - lastWifiCheckMs < 5000) return;
+  lastWifiCheckMs = now;
+
+  wl_status_t st = WiFi.status();
+  if (st == WL_CONNECTED) {
+    if (!wifiWasConnected) {
+      wifiWasConnected = true;
+      Serial.printf("[NET] Wi-Fi Reconnected! IP=%s | RSSI=%ddBm\n",
+                    WiFi.localIP().toString().c_str(), WiFi.RSSI());
+      startEchonetUdp();
+      requestEoliaFull7();
+    }
+  } else {
+    if (wifiWasConnected) {
+      wifiWasConnected = false;
+      Serial.println("[WARN] Wi-Fi Disconnected! Reconnecting...");
+    }
+    if (st == WL_DISCONNECTED || st == WL_CONNECTION_LOST || st == WL_NO_SSID_AVAIL) {
+      WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+    }
+  }
+}
+
+// ==========================================
+// 8. setup / loop
+// ==========================================
+void setup() {
+  Serial.begin(115200);
+  delay(1000);
+
+  Serial.println();
+  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v3: GAS Sync) ===");
+
+  // 1. ハードウェアウォッチドッグ設定（既定初期化済みの場合はreconfigureで上書き）
+  esp_task_wdt_config_t wdtConfig = {
+    .timeout_ms = WDT_TIMEOUT_SEC * 1000,
+    .idle_core_mask = 0,
+    .trigger_panic = true
+  };
+  if (esp_task_wdt_reconfigure(&wdtConfig) != ESP_OK) {
+    esp_task_wdt_init(&wdtConfig);
+  }
+  esp_task_wdt_add(NULL);
+
+  // 2. Wi-Fi初期接続
+  WiFi.mode(WIFI_STA);
+  WiFi.setAutoReconnect(true);
+  WiFi.begin(WIFI_SSID, WIFI_PASSWORD);
+  Serial.print("Connecting Wi-Fi");
+  while (WiFi.status() != WL_CONNECTED) {
+    esp_task_wdt_reset();
+    delay(500);
+    Serial.print(".");
+  }
+  wifiWasConnected = true;
+  Serial.println();
+  Serial.printf("[NET] Wi-Fi Connected! IP=%s | MAC=%s | RSSI=%ddBm\n",
+                WiFi.localIP().toString().c_str(),
+                WiFi.macAddress().c_str(),
+                WiFi.RSSI());
+
+  // 3. ECHONET Lite UDP 3610 開始
+  startEchonetUdp();
+
+  // 4. NimBLEパッシブスキャン初期化（Wi-Fi共存設定）
+  NimBLEDevice::init("");
+  pBLEScan = NimBLEDevice::getScan();
+  pBLEScan->setScanCallbacks(new MyScanCallbacks(), true);
+  pBLEScan->setActiveScan(false);
+  pBLEScan->setInterval(160); // 100ms
+  pBLEScan->setWindow(80);    // 50ms
+
+  // 5. 起動直後にエオリアへ確定7項目 Get を送信
+  delay(300);
+  requestEoliaFull7();
+}
+
+void loop() {
+  esp_task_wdt_reset();
+
+  // 1. Wi-Fi切断監視・自動復帰
+  ensureWifiConnected();
+
+  // 2. BLE短周期スキャン（300ms）
+  pBLEScan->getResults(300, false);
+  pBLEScan->clearResults();
+
+  // 3. ECHONET Lite 受信および 0xBB 補完ステート進行
+  if (WiFi.status() == WL_CONNECTED) {
+    handleEchonetPacket();
+    processEoliaBbSync();
+  }
+
+  // 4. BLE温湿度パケット処理・変化検知・GAS送信
+  uint8_t buf[32];
+  size_t len = 0;
+  int rssi = 0;
+  bool gotPacket = false;
+
+  portENTER_CRITICAL(&dataMux);
+  if (hasNewPacket) {
+    memcpy(buf, latestMfgData, latestMfgLen);
+    len = latestMfgLen;
+    rssi = latestBleRssi;
+    hasNewPacket = false;
+    gotPacket = true;
+  }
+  portEXIT_CRITICAL(&dataMux);
+
+  if (gotPacket) {
+    int tempTenths = 0;
+    int humidity   = 0;
+    if (decodeHub2MfgData(buf, len, tempTenths, humidity)) {
+      if (tempTenths != lastTempTenths || humidity != lastHumidity) {
+        lastTempTenths = tempTenths;
+        lastHumidity   = humidity;
+
+        float tempC = tempTenths / 10.0f;
+        float absH  = calcAbsoluteHumidity(tempC, (float)humidity);
+
+        Serial.printf("[BLE:CHANGE] Temp=%.1f C | Hum=%d %% | AbsHum=%.2f g/m3 | BLE_RSSI=%ddBm | WiFi_RSSI=%ddBm\n",
+                      tempC, humidity, absH, rssi, WiFi.RSSI());
+
+        sendBleToGas(tempC, humidity, absH);
+      }
+    }
+  }
+}
