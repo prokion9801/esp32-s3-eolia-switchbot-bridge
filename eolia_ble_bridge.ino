@@ -20,6 +20,9 @@ const uint32_t WDT_TIMEOUT_SEC = 30;
 // BLEハートビート再送間隔（35分：GAS側30分重複排除を確実に超える間隔）
 const unsigned long BLE_HEARTBEAT_INTERVAL_MS = 35UL * 60UL * 1000UL;
 
+// BLE送信失敗時のクールダウン待機（60秒：HTTP 403等の連続連打防止）
+const unsigned long BLE_FAIL_COOLDOWN_MS = 60UL * 1000UL;
+
 // ==========================================
 // 2. BLE（NimBLE）関連変数
 // ==========================================
@@ -34,6 +37,7 @@ bool hasNewPacket = false;
 int lastTempTenths = -9999; // 0.1℃単位整数（例: 22.5℃ -> 225）
 int lastHumidity   = -1;    // 1%単位整数
 unsigned long lastBleSentMs = 0;
+unsigned long lastBleFailMs = 0;
 
 // ==========================================
 // 3. ECHONET Lite（UDP 3610）関連変数
@@ -453,7 +457,7 @@ void setup() {
   delay(1000);
 
   Serial.println();
-  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v4: GAS Sync + BLE Heartbeat) ===");
+  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v4.1: GAS Sync + BLE Heartbeat + Fail Cooldown) ===");
 
   // 1. ハードウェアウォッチドッグ設定（既定初期化済みの場合はreconfigureで上書き）
   esp_task_wdt_config_t wdtConfig = {
@@ -539,8 +543,10 @@ void loop() {
       bool isChanged   = (tempTenths != lastTempTenths || humidity != lastHumidity);
       bool isHeartbeat = (!isChanged && lastTempTenths != -9999 &&
                           (unsigned long)(now - lastBleSentMs) >= BLE_HEARTBEAT_INTERVAL_MS);
+      bool inCooldown  = (lastBleFailMs != 0 &&
+                          (unsigned long)(now - lastBleFailMs) < BLE_FAIL_COOLDOWN_MS);
 
-      if (isChanged || isHeartbeat) {
+      if ((isChanged || isHeartbeat) && !inCooldown) {
         float tempC = tempTenths / 10.0f;
         float absH  = calcAbsoluteHumidity(tempC, (float)humidity);
 
@@ -552,6 +558,9 @@ void loop() {
           lastTempTenths = tempTenths;
           lastHumidity   = humidity;
           lastBleSentMs  = now;
+          lastBleFailMs  = 0;
+        } else {
+          lastBleFailMs  = now;
         }
       }
     }
