@@ -17,6 +17,9 @@ const uint16_t  ECHONET_PORT = 3610;
 // ウォッチドッグタイムアウト（秒）
 const uint32_t WDT_TIMEOUT_SEC = 30;
 
+// BLEハートビート再送間隔（35分：GAS側30分重複排除を確実に超える間隔）
+const unsigned long BLE_HEARTBEAT_INTERVAL_MS = 35UL * 60UL * 1000UL;
+
 // ==========================================
 // 2. BLE（NimBLE）関連変数
 // ==========================================
@@ -30,6 +33,7 @@ bool hasNewPacket = false;
 
 int lastTempTenths = -9999; // 0.1℃単位整数（例: 22.5℃ -> 225）
 int lastHumidity   = -1;    // 1%単位整数
+unsigned long lastBleSentMs = 0;
 
 // ==========================================
 // 3. ECHONET Lite（UDP 3610）関連変数
@@ -111,7 +115,7 @@ bool postJsonToGas(const String& jsonPayload, const char* logTag) {
   return false;
 }
 
-void sendBleToGas(float tempC, int humidity, float absH) {
+bool sendBleToGas(float tempC, int humidity, float absH) {
   char payload[320];
   snprintf(payload, sizeof(payload),
            "{\"source\":\"esp32_ble\",\"token\":\"%s\",\"context\":{"
@@ -121,7 +125,7 @@ void sendBleToGas(float tempC, int humidity, float absH) {
            tempC,
            humidity,
            absH);
-  postJsonToGas(String(payload), "BLE");
+  return postJsonToGas(String(payload), "BLE");
 }
 
 // ==========================================
@@ -449,7 +453,7 @@ void setup() {
   delay(1000);
 
   Serial.println();
-  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v3: GAS Sync) ===");
+  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v4: GAS Sync + BLE Heartbeat) ===");
 
   // 1. ハードウェアウォッチドッグ設定（既定初期化済みの場合はreconfigureで上書き）
   esp_task_wdt_config_t wdtConfig = {
@@ -511,7 +515,7 @@ void loop() {
     processEoliaBbSync();
   }
 
-  // 4. BLE温湿度パケット処理・変化検知・GAS送信
+  // 4. BLE温湿度パケット処理・変化検知・ハートビート再送・GAS送信
   uint8_t buf[32];
   size_t len = 0;
   int rssi = 0;
@@ -531,17 +535,24 @@ void loop() {
     int tempTenths = 0;
     int humidity   = 0;
     if (decodeHub2MfgData(buf, len, tempTenths, humidity)) {
-      if (tempTenths != lastTempTenths || humidity != lastHumidity) {
-        lastTempTenths = tempTenths;
-        lastHumidity   = humidity;
+      unsigned long now = millis();
+      bool isChanged   = (tempTenths != lastTempTenths || humidity != lastHumidity);
+      bool isHeartbeat = (!isChanged && lastTempTenths != -9999 &&
+                          (unsigned long)(now - lastBleSentMs) >= BLE_HEARTBEAT_INTERVAL_MS);
 
+      if (isChanged || isHeartbeat) {
         float tempC = tempTenths / 10.0f;
         float absH  = calcAbsoluteHumidity(tempC, (float)humidity);
 
-        Serial.printf("[BLE:CHANGE] Temp=%.1f C | Hum=%d %% | AbsHum=%.2f g/m3 | BLE_RSSI=%ddBm | WiFi_RSSI=%ddBm\n",
+        Serial.printf("[BLE:%s] Temp=%.1f C | Hum=%d %% | AbsHum=%.2f g/m3 | BLE_RSSI=%ddBm | WiFi_RSSI=%ddBm\n",
+                      isChanged ? "CHANGE" : "HEARTBEAT",
                       tempC, humidity, absH, rssi, WiFi.RSSI());
 
-        sendBleToGas(tempC, humidity, absH);
+        if (sendBleToGas(tempC, humidity, absH)) {
+          lastTempTenths = tempTenths;
+          lastHumidity   = humidity;
+          lastBleSentMs  = now;
+        }
       }
     }
   }
