@@ -2,9 +2,11 @@
 #include <WiFiUdp.h>
 #include <WiFiClientSecure.h>
 #include <HTTPClient.h>
+#include <WebServer.h>
 #include <NimBLEDevice.h>
 #include <esp_task_wdt.h>
 #include <math.h>
+#include <time.h>
 #include "secrets.h"
 
 // ==========================================
@@ -67,6 +69,151 @@ unsigned long bbStateTimestampMs = 0;
 // Wi-Fi再接続管理用
 unsigned long lastWifiCheckMs = 0;
 bool wifiWasConnected = false;
+
+// ==========================================
+// 3.5 Webステータス表示用キャッシュ（LAN内確認用）
+// ==========================================
+WebServer server(80);
+
+struct LastSentEolia {
+  bool hasData = false;
+  bool gasOk = false;
+  unsigned long sentMs = 0;
+  char timeStr[24]  = "未送信";
+  char event[16]    = "-";
+  char power[8]     = "-";
+  char mode[16]     = "-";
+  char setTemp[16]  = "-";
+  char roomTemp[16] = "-";
+  char diffTemp[16] = "-";
+  char fan[24]      = "-";
+  char swing[48]    = "-";
+} lastSentEolia;
+
+struct LastSentBle {
+  bool hasData = false;
+  bool gasOk = false;
+  unsigned long sentMs = 0;
+  char timeStr[24] = "未送信";
+  char kind[16]    = "-";
+  float tempC      = 0.0f;
+  int humidity     = 0;
+  float absH       = 0.0f;
+} lastSentBle;
+
+void formatCurrentTimeStr(char* outBuf, size_t bufSize) {
+  time_t nowSec = time(nullptr);
+  if (nowSec > 1700000000) {
+    struct tm tmInfo;
+    localtime_r(&nowSec, &tmInfo);
+    snprintf(outBuf, bufSize, "%04d/%02d/%02d %02d:%02d:%02d",
+             tmInfo.tm_year + 1900,
+             tmInfo.tm_mon + 1,
+             tmInfo.tm_mday,
+             tmInfo.tm_hour,
+             tmInfo.tm_min,
+             tmInfo.tm_sec);
+  } else {
+    snprintf(outBuf, bufSize, "NTP未同期");
+  }
+}
+
+void formatElapsedStr(bool hasData, unsigned long targetMs, char* outBuf, size_t bufSize) {
+  if (!hasData) {
+    snprintf(outBuf, bufSize, "-");
+    return;
+  }
+  unsigned long diffSec = (unsigned long)(millis() - targetMs) / 1000UL;
+  if (diffSec < 60) {
+    snprintf(outBuf, bufSize, "%lu秒前", diffSec);
+  } else if (diffSec < 3600) {
+    snprintf(outBuf, bufSize, "%lu分%lu秒前", diffSec / 60UL, diffSec % 60UL);
+  } else {
+    snprintf(outBuf, bufSize, "%lu時間%lu分前", diffSec / 3600UL, (diffSec % 3600UL) / 60UL);
+  }
+}
+
+void handleRoot() {
+  char nowStr[24];
+  char eoliaElapsed[32];
+  char bleElapsed[32];
+  formatCurrentTimeStr(nowStr, sizeof(nowStr));
+  formatElapsedStr(lastSentEolia.hasData, lastSentEolia.sentMs, eoliaElapsed, sizeof(eoliaElapsed));
+  formatElapsedStr(lastSentBle.hasData, lastSentBle.sentMs, bleElapsed, sizeof(bleElapsed));
+
+  char bleTempStr[16] = "-";
+  char bleHumStr[16]  = "-";
+  char bleAbsStr[16]  = "-";
+  if (lastSentBle.hasData) {
+    snprintf(bleTempStr, sizeof(bleTempStr), "%.1f ℃", lastSentBle.tempC);
+    snprintf(bleHumStr, sizeof(bleHumStr), "%d %%", lastSentBle.humidity);
+    snprintf(bleAbsStr, sizeof(bleAbsStr), "%.2f g/m³", lastSentBle.absH);
+  }
+
+  const char* eoliaGasStatus = !lastSentEolia.hasData ? "-" : (lastSentEolia.gasOk ? "成功" : "失敗");
+  const char* bleGasStatus   = !lastSentBle.hasData   ? "-" : (lastSentBle.gasOk   ? "成功" : "失敗");
+
+  static char html[4096];
+  snprintf(html, sizeof(html),
+    "<!DOCTYPE html><html lang=\"ja\"><head>"
+    "<meta charset=\"UTF-8\">"
+    "<meta name=\"viewport\" content=\"width=device-width,initial-scale=1\">"
+    "<title>ESP32-S3 監視ステータス</title>"
+    "<style>"
+    "body{font-family:sans-serif;background:#f4f6f8;color:#222;margin:0;padding:14px;}"
+    ".wrap{max-width:640px;margin:0 auto;}"
+    ".top{display:flex;justify-content:space-between;align-items:center;margin-bottom:12px;gap:8px;}"
+    "h1{font-size:18px;margin:0;}"
+    ".btn{background:#1a73e8;color:#fff;border:none;border-radius:6px;padding:9px 14px;font-size:14px;cursor:pointer;text-decoration:none;}"
+    ".btn:active{background:#1557b0;}"
+    ".card{background:#fff;border-radius:10px;padding:14px;margin-bottom:14px;box-shadow:0 1px 4px rgba(0,0,0,0.08);}"
+    "h2{font-size:15px;margin:0 0 10px;padding-bottom:6px;border-bottom:1px solid #e5e7eb;}"
+    "table{width:100%%;border-collapse:collapse;font-size:14px;}"
+    "th,td{padding:7px 4px;border-bottom:1px solid #f0f0f0;text-align:left;}"
+    "th{width:42%%;color:#555;font-weight:normal;}"
+    "td{font-weight:bold;}"
+    ".sub{font-size:12px;color:#666;font-weight:normal;}"
+    ".foot{font-size:12px;color:#666;text-align:right;}"
+    "</style></head><body><div class=\"wrap\">"
+    "<div class=\"top\"><h1>ESP32-S3 監視ステータス</h1>"
+    "<a class=\"btn\" href=\"/\">更新</a></div>"
+    "<div class=\"card\"><h2>最後に送信したエオリアのデータ</h2><table>"
+    "<tr><th>時刻</th><td>%s <span class=\"sub\">(%s / GAS:%s)</span></td></tr>"
+    "<tr><th>イベント</th><td>%s</td></tr>"
+    "<tr><th>電源</th><td>%s</td></tr>"
+    "<tr><th>運転モード</th><td>%s</td></tr>"
+    "<tr><th>設定温度</th><td>%s</td></tr>"
+    "<tr><th>室温 (0xBB)</th><td>%s</td></tr>"
+    "<tr><th>SwitchBot室温との乖離</th><td>%s</td></tr>"
+    "<tr><th>風量</th><td>%s</td></tr>"
+    "<tr><th>風向</th><td>%s</td></tr>"
+    "</table></div>"
+    "<div class=\"card\"><h2>最後に送信したSwitchBotのデータ</h2><table>"
+    "<tr><th>時刻</th><td>%s <span class=\"sub\">(%s / %s / GAS:%s)</span></td></tr>"
+    "<tr><th>温度</th><td>%s</td></tr>"
+    "<tr><th>相対湿度</th><td>%s</td></tr>"
+    "<tr><th>絶対湿度</th><td>%s</td></tr>"
+    "</table></div>"
+    "<div class=\"foot\">現在時刻: %s | Wi-Fi: %ddBm | 稼働: %lu分</div>"
+    "</div></body></html>",
+    lastSentEolia.timeStr, eoliaElapsed, eoliaGasStatus,
+    lastSentEolia.event,
+    lastSentEolia.power,
+    lastSentEolia.mode,
+    lastSentEolia.setTemp,
+    lastSentEolia.roomTemp,
+    lastSentEolia.diffTemp,
+    lastSentEolia.fan,
+    lastSentEolia.swing,
+    lastSentBle.timeStr, bleElapsed, lastSentBle.kind, bleGasStatus,
+    bleTempStr,
+    bleHumStr,
+    bleAbsStr,
+    nowStr, WiFi.RSSI(), millis() / 60000UL
+  );
+
+  server.send(200, "text/html; charset=utf-8", html);
+}
 
 // ==========================================
 // 4. GAS HTTPS POST 送信処理
@@ -276,7 +423,21 @@ void reportEoliaStatus(const char* tag) {
            diffValStr,
            fanToStr(eolia.epcA0),
            swingStr);
-  postJsonToGas(String(payload), "EOLIA");
+  bool gasOk = postJsonToGas(String(payload), "EOLIA");
+
+  // Web表示用キャッシュ更新（送信成否に関わらず最新データで更新）
+  lastSentEolia.hasData = true;
+  lastSentEolia.gasOk   = gasOk;
+  lastSentEolia.sentMs  = millis();
+  formatCurrentTimeStr(lastSentEolia.timeStr, sizeof(lastSentEolia.timeStr));
+  snprintf(lastSentEolia.event,    sizeof(lastSentEolia.event),    "%s", tag);
+  snprintf(lastSentEolia.power,    sizeof(lastSentEolia.power),    "%s", powerStr);
+  snprintf(lastSentEolia.mode,     sizeof(lastSentEolia.mode),     "%s", modeToStr(eolia.epcB0));
+  snprintf(lastSentEolia.setTemp,  sizeof(lastSentEolia.setTemp),  "%s", setTempStr);
+  snprintf(lastSentEolia.roomTemp, sizeof(lastSentEolia.roomTemp), "%s", roomTempStr);
+  snprintf(lastSentEolia.diffTemp, sizeof(lastSentEolia.diffTemp), "%s", diffValStr);
+  snprintf(lastSentEolia.fan,      sizeof(lastSentEolia.fan),      "%s", fanToStr(eolia.epcA0));
+  snprintf(lastSentEolia.swing,    sizeof(lastSentEolia.swing),    "%s", swingStr);
 }
 
 void sendEchonetGet(const uint8_t* epcs, uint8_t opc) {
@@ -457,7 +618,7 @@ void setup() {
   delay(1000);
 
   Serial.println();
-  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v4.1: GAS Sync + BLE Heartbeat + Fail Cooldown) ===");
+  Serial.println("=== ESP32-S3 SwitchBot BLE + Eolia ECHONET Lite Bridge (v4.2: Web Status + NTP) ===");
 
   // 1. ハードウェアウォッチドッグ設定（既定初期化済みの場合はreconfigureで上書き）
   esp_task_wdt_config_t wdtConfig = {
@@ -487,6 +648,12 @@ void setup() {
                 WiFi.macAddress().c_str(),
                 WiFi.RSSI());
 
+  // 2.5 NTP時刻同期（JST = UTC+9）＆ LAN内Webサーバ開始
+  configTime(9 * 3600, 0, "ntp.nict.jp", "pool.ntp.org");
+  server.on("/", handleRoot);
+  server.begin();
+  Serial.printf("[NET] HTTP Status Server Ready: http://%s/\n", WiFi.localIP().toString().c_str());
+
   // 3. ECHONET Lite UDP 3610 開始
   startEchonetUdp();
 
@@ -506,8 +673,9 @@ void setup() {
 void loop() {
   esp_task_wdt_reset();
 
-  // 1. Wi-Fi切断監視・自動復帰
+  // 1. Wi-Fi切断監視・自動復帰 & LAN内HTTPリクエスト処理
   ensureWifiConnected();
+  server.handleClient();
 
   // 2. BLE短周期スキャン（300ms）
   pBLEScan->getResults(300, false);
@@ -549,12 +717,25 @@ void loop() {
       if ((isChanged || isHeartbeat) && !inCooldown) {
         float tempC = tempTenths / 10.0f;
         float absH  = calcAbsoluteHumidity(tempC, (float)humidity);
+        const char* kindStr = isChanged ? "CHANGE" : "HEARTBEAT";
 
         Serial.printf("[BLE:%s] Temp=%.1f C | Hum=%d %% | AbsHum=%.2f g/m3 | BLE_RSSI=%ddBm | WiFi_RSSI=%ddBm\n",
-                      isChanged ? "CHANGE" : "HEARTBEAT",
+                      kindStr,
                       tempC, humidity, absH, rssi, WiFi.RSSI());
 
-        if (sendBleToGas(tempC, humidity, absH)) {
+        bool bleGasOk = sendBleToGas(tempC, humidity, absH);
+
+        // Web表示用キャッシュ更新（送信成否に関わらず最新データで更新）
+        lastSentBle.hasData  = true;
+        lastSentBle.gasOk    = bleGasOk;
+        lastSentBle.sentMs   = now;
+        formatCurrentTimeStr(lastSentBle.timeStr, sizeof(lastSentBle.timeStr));
+        snprintf(lastSentBle.kind, sizeof(lastSentBle.kind), "%s", kindStr);
+        lastSentBle.tempC    = tempC;
+        lastSentBle.humidity = humidity;
+        lastSentBle.absH     = absH;
+
+        if (bleGasOk) {
           lastTempTenths = tempTenths;
           lastHumidity   = humidity;
           lastBleSentMs  = now;
